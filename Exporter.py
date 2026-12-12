@@ -122,6 +122,7 @@ class Ctx(NamedTuple):
     export_non_design_files: bool
     subfolder_per_model: bool = False  # defaulted so settings saved before this option still load
     save_mesh_bodies: bool = False  # defaulted so settings saved before this option still load
+    save_preview: bool = False  # optional, backward compatible with saved settings
 
     def extend(self, other):
         return self._replace(folder=self.folder / other)
@@ -478,6 +479,83 @@ def export_file(ctx: Ctx, format: Format, doc: LazyDocument, suffix='') -> Count
 
     return Counter(saved=1)
 
+# Use the model/version name so historical previews never overwrite each other.
+PREVIEW_SIZE = 1024
+PREVIEW_VISIBILITY = (
+    'isJointOriginAxesVisible', 'isJointOriginsVisible', 'isJointsVisible',
+    'isOriginAxesVisible', 'isOriginPlanesVisible', 'isOriginPointsVisible',
+    'isSketchesVisible', 'isUserWorkAxesVisible', 'isUserWorkPlanesVisible',
+    'isUserWorkPointsVisible',
+)
+
+
+def export_preview(ctx: Ctx, doc: LazyDocument) -> Counter:
+    output_path = export_filename(ctx, doc.file).with_suffix('.png')
+    if output_path_exists(output_path, doc.file):
+        return Counter(skipped=1)
+
+    doc.open()
+    output_path.parent.mkdir(exist_ok=True, parents=True)
+    viewport = ctx.app.activeViewport
+    original_camera = viewport.camera
+    visibility = None
+    visibility_state = {}
+    try:
+        # Display-only switches: do not change the bodies or their lightbulbs.
+        try:
+            visibility = doc.design.objectVisibility
+            for attr in PREVIEW_VISIBILITY:
+                try:
+                    old = getattr(visibility, attr)
+                    if old:
+                        visibility_state[attr] = old
+                        setattr(visibility, attr, False)
+                except Exception:
+                    log(f'Preview: could not hide {attr}')
+        except Exception:
+            log('Preview: object visibility controls unavailable')
+
+        camera = viewport.camera
+        camera.viewOrientation = adsk.core.ViewOrientations.IsoTopRightViewOrientation
+        camera.cameraType = adsk.core.CameraTypes.OrthographicCameraType
+        camera.isSmoothTransition = False
+        camera.isFitView = True
+        viewport.camera = camera
+        viewport.refresh()
+
+        with atomic_write(output_path) as tmp_path:
+            options = adsk.core.SaveImageFileOptions.create(str(tmp_path))
+            options.width = PREVIEW_SIZE
+            options.height = PREVIEW_SIZE
+            options.isBackgroundTransparent = True
+            options.isAntiAliased = True
+            if not viewport.saveAsImageFileWithOptions(options):
+                raise RuntimeError('Fusion returned false while saving preview')
+            # Refuse an empty or malformed output before publishing it.
+            with tmp_path.open('rb') as image:
+                header = image.read(24)
+            if (len(header) != 24 or header[:8] != b'\x89PNG\r\n\x1a\n'
+                    or header[12:16] != b'IHDR'
+                    or struct.unpack('>II', header[16:24]) != (PREVIEW_SIZE, PREVIEW_SIZE)):
+                raise RuntimeError('Fusion did not produce the requested 1024 x 1024 PNG')
+    finally:
+        for attr, old in visibility_state.items():
+            try:
+                setattr(visibility, attr, old)
+            except Exception:
+                log(f'Preview: could not restore {attr}\n{traceback.format_exc()}')
+        try:
+            original_camera.isSmoothTransition = False
+            viewport.camera = original_camera
+            viewport.refresh()
+        except Exception:
+            log(f'Preview: could not restore camera\n{traceback.format_exc()}')
+
+    set_mtime(output_path, doc.file.dateModified)
+    log(f'Saved preview {output_path}')
+    return Counter(saved=1)
+
+
 def export_drawing(ctx: Ctx, format: Format, doc: LazyDocument) -> Counter:
     output_path = export_filename(ctx, doc.file, format)
     if output_path_exists(output_path, doc.file):
@@ -541,6 +619,14 @@ def visit_file(ctx: Ctx, file: adsk.core.DataFile) -> Counter:
         return counter
 
     with LazyDocument(ctx, file) as doc:
+
+        # Capture before any unhide operations, independently of other exports.
+        if ctx.save_preview and file.fileExtension == 'f3d':
+            try:
+                counter += export_preview(ctx, doc)
+            except Exception:
+                counter.errored += 1
+                log(f'Preview failed for {file.name} v{file.versionNumber}\n{traceback.format_exc()}')
 
         if ctx.save_sketches and file.fileExtension != 'f2d':
             doc.open()
@@ -694,6 +780,7 @@ class I(StrEnum):
     all_versions = 'all_versions'
     save_sketches = 'save_sketches'
     save_mesh_bodies = 'save_mesh_bodies'
+    save_preview = 'save_preview'
     version_separator_is_space = 'version_separator_is_space'
     export_non_design_files = 'export_non_design_files'
     subfolder_per_model = 'subfolder_per_model'
@@ -794,6 +881,9 @@ class ExporterCommandCreatedEventHandler(adsk.core.CommandCreatedEventHandler):
             save_mesh_bodies = last_settings.get(I.save_mesh_bodies, False)
             inputs.addBoolValueInput(I.save_mesh_bodies, 'Save Mesh Bodies as STL', True, '', save_mesh_bodies)
 
+            save_preview = last_settings.get(I.save_preview, False)
+            inputs.addBoolValueInput(I.save_preview, 'Save Preview as PNG (1024 x 1024)', True, '', save_preview)
+
             version_separator_is_space = last_settings.get(I.version_separator_is_space, VERSION_SEPARATOR == ' ')
             inputs.addBoolValueInput(I.version_separator_is_space, 'Version Separator is Space', True, '', version_separator_is_space)
 
@@ -876,6 +966,7 @@ class ExporterCommandExecuteHandler(adsk.core.CommandEventHandler):
                 I.unhide_all: unhide_all_value,
                 I.save_sketches: iv(I.save_sketches),
                 I.save_mesh_bodies: iv(I.save_mesh_bodies),
+                I.save_preview: iv(I.save_preview),
                 I.version_count: iv(I.version_count),
                 I.all_versions: iv(I.all_versions),
                 I.version_separator_is_space: iv(I.version_separator_is_space),
@@ -897,6 +988,7 @@ class ExporterCommandExecuteHandler(adsk.core.CommandEventHandler):
                 unhide_all = UnhideAllFromName[unhide_all_value],
                 save_sketches = iv(I.save_sketches),
                 save_mesh_bodies = iv(I.save_mesh_bodies),
+                save_preview = iv(I.save_preview),
                 num_versions = -1 if iv(I.all_versions) else iv(I.version_count),
                 export_non_design_files = iv(I.export_non_design_files),
                 subfolder_per_model = iv(I.subfolder_per_model),
